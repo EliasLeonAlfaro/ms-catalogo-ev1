@@ -1,23 +1,33 @@
-name: Deploy Catalogo v2asdasdasdsad
+name: Deploy Catalogo
 
 on:
   push:
     branches:
       - deploy
 
+concurrency:
+  group: deploy-ms-catalogo
+  cancel-in-progress: false
+
 jobs:
+
   deploy:
+
     runs-on: ubuntu-latest
 
     steps:
+
       - name: Checkout codigo
         uses: actions/checkout@v4
 
       - name: Configurar SSH
         run: |
           mkdir -p ~/.ssh
+
           echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2_key
+
           chmod 600 ~/.ssh/ec2_key
+
           ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
 
       - name: Crear carpeta remota
@@ -30,31 +40,63 @@ jobs:
         run: |
           scp -i ~/.ssh/ec2_key -r \
             Dockerfile \
+            docker-compose.yml \
             .dockerignore \
             pom.xml \
             src \
             "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:~/cloudnative/ms-catalogo/"
 
-      - name: Desplegar Catalogo
+      - name: Desplegar Catalogo con Docker Compose
         run: |
           ssh -i ~/.ssh/ec2_key \
             "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" << 'EOF'
 
+          set -euo pipefail
+
           cd ~/cloudnative/ms-catalogo
 
-          docker build -t ms-catalogo .
+          echo "Validando archivos de configuracion..."
 
-          docker rm -f ms-catalogo || true
+          test -f /home/ec2-user/cloudnative/catalogo.env
 
-          docker run -d \
-            --name ms-catalogo \
-            --restart unless-stopped \
-            --network cloudnative-network \
-            -p 8082:8082 \
-            --env-file ~/cloudnative/catalogo.env \
-            -v /home/ec2-user/cloudnative/wallet-catalogo:/app/wallet:ro \
-            ms-catalogo
+          test -d /home/ec2-user/cloudnative/wallet-catalogo
 
-          docker image prune -f
+          docker network inspect cloudnative-network >/dev/null
+
+          echo "Validando Docker Compose..."
+
+          docker compose -p ms-catalogo config --quiet
+
+          echo "Construyendo nueva imagen..."
+
+          docker compose -p ms-catalogo build
+
+          echo "Verificando contenedor existente..."
+
+          if docker container inspect ms-catalogo >/dev/null 2>&1; then
+
+            COMPOSE_PROJECT=$(docker inspect \
+              -f '{{ index .Config.Labels "com.docker.compose.project" }}' \
+              ms-catalogo)
+
+            if [ "$COMPOSE_PROJECT" != "ms-catalogo" ]; then
+
+              echo "Migrando contenedor anterior a Docker Compose..."
+
+              docker rm -f ms-catalogo
+
+            fi
+
+          fi
+
+          echo "Levantando microservicio..."
+
+          docker compose -p ms-catalogo up -d --no-build
+
+          echo "Verificando estado del contenedor..."
+
+          docker compose -p ms-catalogo ps
+
+          echo "Despliegue finalizado."
 
           EOF

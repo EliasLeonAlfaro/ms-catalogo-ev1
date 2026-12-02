@@ -1,0 +1,30 @@
+services:
+
+  ms-catalogo:
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: ms-catalogo:latest
+
+    container_name: ms-catalogo
+
+    restart: unless-stopped
+
+    ports:
+      - "8082:8082"
+
+    env_file:
+      - /home/ec2-user/cloudnative/catalogo.env
+
+    volumes:
+      - /home/ec2-user/cloudnative/wallet-catalogo:/app/wallet:ro
+
+    networks:
+      - cloudnative-network
+
+networks:
+
+  cloudnative-network:
+    external: true

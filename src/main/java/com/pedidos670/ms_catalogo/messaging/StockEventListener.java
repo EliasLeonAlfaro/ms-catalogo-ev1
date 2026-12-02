@@ -1,11 +1,11 @@
 package com.pedidos670.ms_catalogo.messaging;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.pedidos670.ms_catalogo.config.RabbitConfig;
-import com.pedidos670.ms_catalogo.event.PedidoAceptadoEvent;
 import com.pedidos670.ms_catalogo.Entidades.ProcessedEvent;
 import com.pedidos670.ms_catalogo.Repositorio.ProcessedEventRepository;
 import com.pedidos670.ms_catalogo.Repositorio.ProductoRepositorio;
+import com.pedidos670.ms_catalogo.event.PedidoAceptadoEvent;
+import com.pedidos670.ms_catalogo.event.StockAnalyticsEvent;
 import com.rabbitmq.client.Channel;
 
 import lombok.RequiredArgsConstructor;
@@ -13,6 +13,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -27,22 +28,25 @@ import java.time.LocalDateTime;
 public class StockEventListener {
 
     private final ObjectMapper objectMapper;
+
     private final ProductoRepositorio productoRepositorio;
+
     private final ProcessedEventRepository processedEventRepository;
+
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     @RabbitListener(
             queues = RabbitNames.CATALOGO_STOCK_QUEUE,
             autoStartup = "${APP_RABBITMQ_LISTENER_ENABLED:false}"
     )
-    @Transactional
+    @Transactional(rollbackFor = Exception.class)
     public void procesarPedidoAceptado(
             Message message,
             Channel channel
     ) throws Exception {
 
-        long deliveryTag =
-                message.getMessageProperties()
-                        .getDeliveryTag();
+        long deliveryTag = message.getMessageProperties()
+                .getDeliveryTag();
 
         PedidoAceptadoEvent evento;
 
@@ -70,7 +74,9 @@ public class StockEventListener {
             return;
         }
 
-        if (evento.getEventId() == null) {
+        // VALIDACIÓN DEL EVENTO
+
+        if (evento == null || evento.getEventId() == null) {
 
             rejectToDlq(
                     channel,
@@ -111,7 +117,10 @@ public class StockEventListener {
         }
 
         if (
-                evento.getProductoId() == null
+                evento.getPedidoId() == null
+                        || evento.getPedidoId() <= 0
+                        || evento.getProductoId() == null
+                        || evento.getProductoId() <= 0
                         || evento.getCantidad() == null
                         || evento.getCantidad() <= 0
         ) {
@@ -119,11 +128,13 @@ public class StockEventListener {
             rejectToDlq(
                     channel,
                     deliveryTag,
-                    "Producto o cantidad inválidos"
+                    "Pedido, producto o cantidad inválidos"
             );
 
             return;
         }
+
+        // IDEMPOTENCIA
 
         if (
                 processedEventRepository.existsById(
@@ -146,6 +157,8 @@ public class StockEventListener {
         }
 
         try {
+
+            // ACTUALIZACIÓN ATÓMICA DEL STOCK
 
             int filasActualizadas =
                     productoRepositorio.reducirStockAtomico(
@@ -182,6 +195,8 @@ public class StockEventListener {
                 return;
             }
 
+            // REGISTRO DEL EVENTO PROCESADO
+
             ProcessedEvent processedEvent =
                     new ProcessedEvent(
                             evento.getEventId(),
@@ -192,11 +207,17 @@ public class StockEventListener {
                     processedEvent
             );
 
+            // ACK RABBITMQ DESPUÉS DEL COMMIT
+
             registerAckAfterCommit(
                     channel,
                     deliveryTag,
                     evento
             );
+
+            // EVENTO ANALÍTICO KAFKA DESPUÉS DEL COMMIT
+
+            publicarEventoAnalitico(evento);
 
             log.info(
                     "Evento procesado correctamente. eventId={}, pedidoId={}, productoId={}, cantidad={}",
@@ -217,6 +238,25 @@ public class StockEventListener {
 
             throw ex;
         }
+    }
+
+    private void publicarEventoAnalitico(
+            PedidoAceptadoEvent evento
+    ) {
+
+        StockAnalyticsEvent stockEvent =
+                new StockAnalyticsEvent(
+                        evento.getEventId(),
+                        KafkaNames.STOCK_ACTUALIZADO_EVENT,
+                        evento.getPedidoId(),
+                        evento.getProductoId(),
+                        evento.getCantidad(),
+                        LocalDateTime.now()
+                );
+
+        applicationEventPublisher.publishEvent(
+                stockEvent
+        );
     }
 
     private void registerAckAfterCommit(
